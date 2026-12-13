@@ -19,14 +19,20 @@ This repository contains the OpenAPI 3.1 specification that describes every endp
 | `POST` | `/api/v1/verify_inline?email={email}` | Inline email validation (single, synchronous) |
 | `POST` | `/api/v1/verify` | Batch email verification (list upload, async) |
 | `GET`  | `/me` | Account info, API keys, and plan details |
+| `GET`  | `/api/v1/free/email/check?email={email}` | Keyless check of one email address |
+| `GET`  | `/api/v1/free/email/inspect?email={email}` | Keyless syntax and list-flag inspect |
+| `GET`  | `/api/v1/free/domain/records?domain={domain}` | Keyless MX, SPF, and DMARC lookup |
+| `GET`  | `/api/v1/free/limits` | Peek free allowances without using them |
 
 ## Authentication
 
-All endpoints use Bearer token authentication:
+Paid verification and account endpoints use Bearer token authentication:
 
 ```
 Authorization: Bearer YOUR_API_KEY
 ```
+
+The `/api/v1/free` tools do not use an API key.
 
 ## Validation States
 
@@ -118,6 +124,7 @@ The `examples/` directory contains ready-to-use samples:
 truelist-openapi/
 ├── openapi.yaml          # OpenAPI 3.1 spec (source of truth)
 ├── openapi.json          # JSON version of the spec
+├── .spectral.yaml        # Spectral ruleset used by CI
 ├── README.md
 ├── LICENSE
 ├── .gitignore

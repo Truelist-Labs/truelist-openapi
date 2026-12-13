@@ -8,21 +8,31 @@ info:
 
     ## Authentication
 
-    All endpoints require a Bearer token in the `Authorization` header:
+    Account and paid verification endpoints require a Bearer token in the
+    `Authorization` header:
 
     ```
     Authorization: Bearer YOUR_API_KEY
     ```
 
+    The free agent tools under `/api/v1/free` do not use an API key.
+
     ## Rate Limits
 
-    | Endpoint              | Limit           |
-    |-----------------------|-----------------|
-    | `/api/v1/verify_inline` | 10 requests/s |
-    | `/api/v1/verify`      | 10 requests/s   |
-    | `/me`                 | 10 requests/s   |
+    | Endpoint                | Limit                                      |
+    |-------------------------|--------------------------------------------|
+    | `/api/v1/verify_inline` | 10 requests/s                              |
+    | `/api/v1/verify`        | 10 requests/s                              |
+    | `/me`                   | 10 requests/s                              |
+    | `/api/v1/free/email/check` | 25 checks per UTC day, 10 per 10 minutes |
+    | `/api/v1/free/email/inspect` and `/api/v1/free/domain/records` | 50 per hour and 500 per UTC day, shared |
+    | `/api/v1/free/limits`   | Does not use the free allowance            |
 
-    When you exceed a rate limit the API returns `429 Too Many Requests`.
+    Paid endpoints return `429 Too Many Requests` when you exceed their
+    per-second limit. Free tools return `429` with `error_code`
+    `free_limit_reached` when the per-network allowance is used up. When free
+    checks are paused for everyone, `GET /api/v1/free/email/check` returns
+    `503` with `error_code` `free_tier_paused`.
 
     ## Validation States
 
@@ -59,6 +69,10 @@ tags:
     description: Upload lists for batch email verification.
   - name: Account
     description: Retrieve account information.
+  - name: Free tools
+    description: |
+      Keyless tools for trying Truelist without an API key. One address or
+      domain per call. These routes do not require authentication.
 
 security:
   - BearerAuth: []
@@ -181,6 +195,205 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  /api/v1/free/email/check:
+    get:
+      operationId: checkFreeEmail
+      tags:
+        - Free tools
+      summary: Check one email address
+      description: |
+        Check a single email address without an API key. Send one address in
+        the `email` query parameter.
+
+        `is_valid` is true only when `email_state` is `ok`. A result that
+        cannot be confirmed comes back as `unknown`, or as `risky` with
+        `email_sub_state` `accept_all`, and includes `next_step`. Those
+        results are not marked valid.
+
+        Reserved domains such as `example.com`, `.test`, `.invalid`, and
+        `.localhost` return `email_invalid` / `failed_mx_check` and do not
+        use the daily allowance. A repeated address within 24 hours returns
+        the same verdict and does not use another check.
+
+        `POST /api/v1/free/email/check` accepts the same `email` value as a
+        query parameter or JSON field and returns the same responses.
+
+        While free tools are turned off, this route returns `404` with an
+        empty body.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/FreeEmail"
+      responses:
+        "200":
+          description: Check result. This does not mean the address is valid; read `is_valid`.
+          headers:
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimitLimit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimitRemaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FreeEmailCheck"
+              examples:
+                reservedDomain:
+                  $ref: "#/components/examples/FreeEmailCheckReservedDomain"
+                confirmed:
+                  $ref: "#/components/examples/FreeEmailCheckConfirmed"
+                unknown:
+                  $ref: "#/components/examples/FreeEmailCheckUnknown"
+        "400":
+          $ref: "#/components/responses/FreeCheckBadRequest"
+        "403":
+          $ref: "#/components/responses/FreeTierBlocked"
+        "404":
+          $ref: "#/components/responses/FreeToolsDisabled"
+        "429":
+          $ref: "#/components/responses/FreeCheckTooManyRequests"
+        "503":
+          $ref: "#/components/responses/FreeTierPaused"
+
+  /api/v1/free/email/inspect:
+    get:
+      operationId: inspectFreeEmail
+      tags:
+        - Free tools
+      summary: Inspect email syntax and list flags
+      description: |
+        Inspect one address for syntax, a typo suggestion, and whether the
+        domain is disposable, role-based, or a free mailbox provider. This
+        does not decide whether the mailbox can receive mail. Use
+        `/api/v1/free/email/check` for a verdict.
+
+        An address with invalid syntax returns `200` with `valid_syntax`
+        false and does not use the lookup allowance. A URL, an IP address,
+        or a non-public name returns `422`.
+
+        Inspect shares its hourly and daily allowance with
+        `/api/v1/free/domain/records`. Reading `/api/v1/free/limits` does
+        not use that allowance. A repeated address is not counted again.
+
+        While free tools are turned off, this route returns `404` with an
+        empty body.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/FreeEmail"
+      responses:
+        "200":
+          description: Syntax and list-flag result.
+          headers:
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimitLimit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimitRemaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FreeEmailInspect"
+              examples:
+                address:
+                  $ref: "#/components/examples/FreeEmailInspectAddress"
+                roleAddress:
+                  $ref: "#/components/examples/FreeEmailInspectRole"
+                invalidSyntax:
+                  $ref: "#/components/examples/FreeEmailInspectInvalidSyntax"
+        "404":
+          $ref: "#/components/responses/FreeToolsDisabled"
+        "422":
+          $ref: "#/components/responses/FreeInvalidInput"
+        "429":
+          $ref: "#/components/responses/FreeLimitReached"
+
+  /api/v1/free/domain/records:
+    get:
+      operationId: lookupFreeDomainRecords
+      tags:
+        - Free tools
+      summary: Look up published mail DNS records
+      description: |
+        Look up the published mail DNS records for one domain: MX, SPF, and
+        DMARC, plus an overall grade and the first fix to make. DMARC
+        alignment tags are reported in `dmarc.errors` when they are not
+        valid. This route does not list DKIM selectors.
+
+        Send a public domain name such as `example.com`. URLs, IP addresses,
+        paths, and non-public names return `422` and do not use the lookup
+        allowance.
+
+        This route shares its hourly and daily allowance with
+        `/api/v1/free/email/inspect`. A repeated domain is not counted again.
+        A DNS lookup that times out returns `504` and does use one lookup.
+        When DNS cannot answer, the route returns `503` with `error`
+        `dns_unavailable` and does not use the lookup.
+
+        The example records are illustrative. `example.com` is a reserved
+        documentation domain.
+
+        While free tools are turned off, this route returns `404` with an
+        empty body.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/FreeDomain"
+      responses:
+        "200":
+          description: Published MX, SPF, and DMARC records, with a grade.
+          headers:
+            RateLimit-Limit:
+              $ref: "#/components/headers/RateLimitLimit"
+            RateLimit-Remaining:
+              $ref: "#/components/headers/RateLimitRemaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FreeDomainRecords"
+              examples:
+                healthy:
+                  $ref: "#/components/examples/FreeDomainRecordsHealthy"
+                missingMail:
+                  $ref: "#/components/examples/FreeDomainRecordsMissing"
+        "404":
+          $ref: "#/components/responses/FreeToolsDisabled"
+        "422":
+          $ref: "#/components/responses/FreeInvalidInput"
+        "429":
+          $ref: "#/components/responses/FreeLimitReached"
+        "503":
+          $ref: "#/components/responses/FreeDnsUnavailable"
+        "504":
+          $ref: "#/components/responses/FreeDnsTimeout"
+
+  /api/v1/free/limits:
+    get:
+      operationId: getFreeLimits
+      tags:
+        - Free tools
+      summary: Peek free-tool limits
+      description: |
+        Read the current per-network allowance for free checks and for
+        inspect/domain lookups, including when each window resets. This
+        call does not use either allowance.
+
+        `check` is the allowance for `/api/v1/free/email/check` (25 per UTC
+        day, and a burst of 10 per 10 minutes). `lookup` is the shared
+        allowance for `/api/v1/free/email/inspect` and
+        `/api/v1/free/domain/records` (50 per hour and 500 per UTC day).
+
+        While free tools are turned off, this route returns `404` with an
+        empty body.
+      security: []
+      responses:
+        "200":
+          description: Current allowances. Nothing was consumed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FreeLimits"
+              examples:
+                fresh:
+                  $ref: "#/components/examples/FreeLimitsFresh"
+        "404":
+          $ref: "#/components/responses/FreeToolsDisabled"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -188,6 +401,48 @@ components:
       scheme: bearer
       description: |
         API key for authentication. Pass as `Authorization: Bearer YOUR_API_KEY`.
+        Not used by `/api/v1/free` routes.
+
+  parameters:
+    FreeEmail:
+      name: email
+      in: query
+      required: true
+      description: One email address. Example addresses use the reserved domain `example.com`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 254
+      example: alex@example.com
+    FreeDomain:
+      name: domain
+      in: query
+      required: true
+      description: |
+        One public domain name, such as `example.com`. Do not send a URL,
+        an email address, or an IP address.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 253
+      example: example.com
+
+  headers:
+    RateLimitLimit:
+      description: The allowance for the window that this response is counting against.
+      schema:
+        type: integer
+      example: 25
+    RateLimitRemaining:
+      description: Calls left in that window after this response.
+      schema:
+        type: integer
+      example: 24
+    RetryAfter:
+      description: Seconds to wait before retrying. Also returned as `retry_after` in the body.
+      schema:
+        type: integer
+      example: 600
 
   schemas:
     EmailResult:
@@ -360,6 +615,984 @@ components:
         - `unknown_error` -- The sub-state could not be determined.
         - `failed_smtp_check` -- The SMTP check failed for this address.
 
+    FreeEmailCheck:
+      type: object
+      required:
+        - address
+        - domain
+        - email_state
+        - email_sub_state
+        - is_valid
+        - is_free
+        - is_role
+        - is_disposable
+        - is_accept_all
+        - is_alias
+        - checked_at
+        - free_checks_left
+        - resets_at
+      properties:
+        address:
+          type: string
+          description: The address that was checked, after trimming and lowercasing.
+          example: alex@example.com
+        domain:
+          type: string
+          description: The domain part of the address.
+          example: example.com
+        canonical:
+          type:
+            - string
+            - "null"
+          description: Canonical form of the address, or null when there is none.
+        mx_record:
+          type:
+            - string
+            - "null"
+          description: Mail server hostname for the domain, or null when none was found.
+        email_state:
+          $ref: "#/components/schemas/EmailState"
+        email_sub_state:
+          type: string
+          description: |
+            A more specific label for the verdict. Common values include
+            `email_ok`, `is_role`, `is_disposable`, `accept_all`,
+            `failed_syntax_check`, `failed_mx_check`, `failed_no_mailbox`,
+            `failed_smtp_check`, `failed_greylisted`, `timed_out`, and
+            `unknown_error`.
+          example: failed_mx_check
+        confidence:
+          type:
+            - integer
+            - "null"
+          description: Confidence in the verdict, from 0 to 100, or null when it was not set.
+        verified_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When the verdict was produced.
+        did_you_mean:
+          type:
+            - string
+            - "null"
+          description: A suggested correction when the address looks mistyped. Null when there is no suggestion.
+        inbox_provider:
+          type:
+            - string
+            - "null"
+          description: |
+            Mailbox provider inferred from the domain and its mail server, or
+            null when no mail server was found. Values include `gmail`,
+            `google_workspace`, `outlook`, `microsoft_365`, `yahoo`, `icloud`,
+            and `other`.
+        is_free:
+          type: boolean
+          description: True when the domain is a free mailbox provider.
+        is_role:
+          type: boolean
+          description: True when the address is role-based, such as info@ or admin@.
+        is_disposable:
+          type: boolean
+          description: True when the domain is a disposable or temporary mailbox provider.
+        is_accept_all:
+          type: boolean
+          description: True when the domain accepts mail for every address.
+        is_alias:
+          type: boolean
+          description: True when the address contains a plus-tag, such as alex+news@example.com.
+        is_valid:
+          type: boolean
+          description: True only when `email_state` is `ok`. Every other state is false.
+        checked_at:
+          type: string
+          format: date-time
+          description: When this verdict was recorded. A repeat within 24 hours returns the same timestamp.
+        free_checks_left:
+          type: integer
+          minimum: 0
+          description: Email checks remaining for this network today. Defaults to 25 per UTC day.
+        resets_at:
+          type: string
+          format: date-time
+          description: When the daily check allowance resets, at 00:00 UTC.
+        next_step:
+          $ref: "#/components/schemas/FreeNextStep"
+
+    FreeNextStep:
+      type: object
+      description: |
+        Present when the free check cannot confirm the address. The address
+        is not marked valid. A free account includes 100 validations.
+      required:
+        - action
+        - message
+        - signup_url
+      properties:
+        action:
+          type: string
+          enum:
+            - deeper_check
+          description: What to do next. `deeper_check` means sign up and run the check on an account.
+        message:
+          type: string
+          description: Text an agent can show the user.
+        signup_url:
+          type: string
+          format: uri
+          description: Account sign-up link, including `ref=free-api`.
+
+    FreeEmailInspect:
+      type: object
+      required:
+        - email
+        - valid_syntax
+        - disposable
+        - role
+        - free_provider
+        - free_calls_left
+        - resets_at
+      properties:
+        email:
+          type: string
+          description: The address that was inspected.
+          example: alex@example.com
+        valid_syntax:
+          type: boolean
+          description: True when the address is syntactically usable.
+        did_you_mean:
+          type:
+            - string
+            - "null"
+          description: A suggested correction, such as a common domain typo. Null when there is no suggestion.
+        disposable:
+          type: boolean
+          description: True when the domain is a disposable or temporary mailbox provider.
+        role:
+          type: boolean
+          description: True when the local part is role-based, such as info@ or admin@.
+        free_provider:
+          type: boolean
+          description: True when the domain is a free mailbox provider.
+        domain:
+          type:
+            - string
+            - "null"
+          description: The domain part when syntax is valid. Null when syntax is not valid.
+        free_calls_left:
+          type: integer
+          minimum: 0
+          description: Shared inspect and domain lookups remaining today. Defaults to 500 per UTC day.
+        resets_at:
+          type: string
+          format: date-time
+          description: When the daily lookup allowance resets, at 00:00 UTC.
+
+    FreeDomainRecords:
+      type: object
+      required:
+        - domain
+        - mx
+        - spf
+        - dmarc
+        - grade
+        - score
+        - deliverability_monitoring
+        - free_calls_left
+        - resets_at
+      properties:
+        domain:
+          type: string
+          example: example.com
+        mx:
+          $ref: "#/components/schemas/FreeMxReport"
+        provider:
+          type:
+            - string
+            - "null"
+          description: Display name of the mail host, such as Google Workspace or Microsoft 365.
+        spf:
+          $ref: "#/components/schemas/FreeSpfReport"
+        dmarc:
+          $ref: "#/components/schemas/FreeDmarcReport"
+        grade:
+          type: string
+          enum:
+            - A+
+            - A
+            - B
+            - C
+            - D
+            - F
+          description: Overall grade of the published mail records.
+        score:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Score behind `grade`, from 0 to 100.
+        fix_first:
+          type:
+            - string
+            - "null"
+          description: The first plain-language fix, or null when the records are in good shape.
+        deliverability_monitoring:
+          $ref: "#/components/schemas/FreeMonitoringOffer"
+        free_calls_left:
+          type: integer
+          minimum: 0
+          description: Shared inspect and domain lookups remaining today.
+        resets_at:
+          type: string
+          format: date-time
+          description: When the daily lookup allowance resets, at 00:00 UTC.
+
+    FreeMxReport:
+      type: object
+      required:
+        - records
+        - providers
+        - null_mx
+        - implicit_mx
+        - status
+        - checks
+      properties:
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/FreeMxRecord"
+        providers:
+          type: array
+          items:
+            type: string
+          description: Provider names found on the mail servers.
+        null_mx:
+          type: boolean
+          description: True when the domain publishes a null MX and does not accept email.
+        implicit_mx:
+          type: boolean
+          description: True when there is no MX and senders would fall back to the domain address.
+        broken_mx:
+          type: boolean
+          description: True when an MX target is the root in a way that breaks mail delivery.
+        status:
+          type: string
+          enum:
+            - valid
+            - invalid
+            - missing
+        checks:
+          type: array
+          items:
+            $ref: "#/components/schemas/FreeDnsCheck"
+
+    FreeMxRecord:
+      type: object
+      required:
+        - priority
+        - addresses
+        - ip_literal
+      properties:
+        priority:
+          type: integer
+          description: MX priority. Lower values are preferred.
+        host:
+          type:
+            - string
+            - "null"
+          description: Mail server hostname. Null when the target is not a public address.
+        provider:
+          type:
+            - string
+            - "null"
+          description: Provider name for this host, or null when it is not recognized.
+        addresses:
+          type: array
+          items:
+            type: string
+          description: Public addresses for the host. Private and link-local addresses are omitted.
+        ip_literal:
+          type: boolean
+          description: True when the MX target is an IP address rather than a hostname.
+
+    FreeDnsCheck:
+      type: object
+      required:
+        - level
+        - text
+      properties:
+        level:
+          type: string
+          enum:
+            - ok
+            - info
+            - warning
+            - error
+        text:
+          type: string
+          description: Plain-language note about the records.
+
+    FreeSpfReport:
+      type: object
+      required:
+        - present
+        - valid
+        - status
+        - lookup_count
+        - lookup_limit
+        - mechanisms
+        - includes
+        - errors
+        - warnings
+      properties:
+        present:
+          type: boolean
+        valid:
+          type: boolean
+          description: True when a single SPF record was parsed without errors.
+        status:
+          type: string
+          enum:
+            - valid
+            - invalid
+            - missing
+            - error
+          description: "`error` means more than one SPF record was published."
+        raw:
+          type:
+            - string
+            - "null"
+          description: The published SPF text, or null when there is none.
+        lookup_count:
+          type: integer
+          description: DNS lookups the published SPF record asks for. Includes are not followed.
+        lookup_limit:
+          type: integer
+          description: Receivers ignore SPF records that need more than this many lookups. The limit is 10.
+          example: 10
+        all:
+          type:
+            - string
+            - "null"
+          description: The `all` mechanism, such as `-all`, or null when the record has none.
+        mechanisms:
+          type: array
+          items:
+            type: string
+        includes:
+          type: array
+          items:
+            type: string
+          description: Domains named by `include:`.
+        errors:
+          type: array
+          items:
+            type: string
+        warnings:
+          type: array
+          items:
+            type: string
+
+    FreeDmarcReport:
+      type: object
+      required:
+        - present
+        - valid
+        - status
+        - rua
+        - ruf
+        - errors
+        - warnings
+      properties:
+        present:
+          type: boolean
+        valid:
+          type: boolean
+        status:
+          type: string
+          enum:
+            - valid
+            - invalid
+            - missing
+            - error
+          description: "`error` means more than one DMARC record was published."
+        raw:
+          type:
+            - string
+            - "null"
+          description: The published DMARC text, or null when there is none.
+        policy:
+          type:
+            - string
+            - "null"
+          description: The `p=` policy (`none`, `quarantine`, or `reject`), or null when it is not set. `none` still accepts mail that fails the policy.
+        subdomain_policy:
+          type:
+            - string
+            - "null"
+          description: The `sp=` policy for subdomains, or null when it is not set.
+        percentage:
+          type:
+            - integer
+            - "null"
+          description: The `pct=` value, from 0 to 100, or null when it is not set.
+        rua:
+          type: array
+          items:
+            type: string
+          description: Aggregate report addresses from `rua=`.
+        ruf:
+          type: array
+          items:
+            type: string
+          description: Failure report addresses from `ruf=`.
+        errors:
+          type: array
+          items:
+            type: string
+          description: |
+            Problems in the published record, including an alignment tag
+            (`aspf` or `adkim`) that is not `r` or `s`.
+        warnings:
+          type: array
+          items:
+            type: string
+
+    FreeMonitoringOffer:
+      type: object
+      required:
+        - name
+        - price
+        - url
+      properties:
+        name:
+          type: string
+          example: Deliverability Monitoring
+        price:
+          type: string
+          example: $49/month
+        url:
+          type: string
+          format: uri
+          description: Pricing page, including `ref=free-api`.
+
+    FreeLimits:
+      type: object
+      required:
+        - check
+        - lookup
+        - signup
+        - upgrade
+      properties:
+        check:
+          $ref: "#/components/schemas/FreeCheckWindows"
+        lookup:
+          $ref: "#/components/schemas/FreeLookupWindows"
+        signup:
+          $ref: "#/components/schemas/FreePointer"
+        upgrade:
+          $ref: "#/components/schemas/FreePointer"
+
+    FreeCheckWindows:
+      type: object
+      required:
+        - day
+        - burst
+      description: Allowance for `/api/v1/free/email/check`.
+      properties:
+        day:
+          $ref: "#/components/schemas/FreeWindow"
+        burst:
+          $ref: "#/components/schemas/FreeWindow"
+
+    FreeLookupWindows:
+      type: object
+      required:
+        - hour
+        - day
+      description: Shared allowance for inspect and domain lookups.
+      properties:
+        hour:
+          $ref: "#/components/schemas/FreeWindow"
+        day:
+          $ref: "#/components/schemas/FreeWindow"
+
+    FreeWindow:
+      type: object
+      required:
+        - limit
+        - remaining
+        - resets_at
+      properties:
+        limit:
+          type: integer
+          minimum: 0
+          description: Calls allowed in this window.
+        remaining:
+          type: integer
+          minimum: 0
+          description: Calls left in this window.
+        resets_at:
+          type: string
+          format: date-time
+          description: When this window resets.
+
+    FreePointer:
+      type: object
+      required:
+        - url
+        - text
+      properties:
+        url:
+          type: string
+          format: uri
+        text:
+          type: string
+          description: Short explanation an agent can show the user.
+
+    FreeCheckBadRequestBody:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          enum:
+            - email_required
+            - email_too_long
+            - one_address_per_call
+          description: |
+            `email_required` when `email` is missing. `email_too_long` when
+            it is longer than 254 characters. `one_address_per_call` when
+            the value contains more than one address.
+        message:
+          type: string
+          description: Present for `one_address_per_call`.
+        signup_url:
+          type: string
+          format: uri
+          description: Present for `one_address_per_call`. A free account can check a list.
+
+    FreeInvalidInputBody:
+      type: object
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+          enum:
+            - invalid_input
+        message:
+          type: string
+          description: |
+            What to change. URLs, IP addresses, and non-public names are
+            rejected. Examples include "Enter a public domain name, like
+            example.com." and "URLs are not accepted."
+
+    FreeAgentError:
+      type: object
+      required:
+        - error
+        - error_code
+        - instructions_for_agent
+        - signup_url
+      description: |
+        An error an agent can act on. `error` is the message to show a
+        person. `instructions_for_agent` says what the agent should do
+        next. `signup_url` opens account sign-up, including `ref=free-api`.
+        A free account includes 100 validations and does not need a card.
+      properties:
+        error:
+          type: string
+        error_code:
+          type: string
+          enum:
+            - free_limit_reached
+            - free_tier_paused
+            - free_tier_blocked
+            - free_tier_domain_throttled
+        instructions_for_agent:
+          type: string
+          description: What the agent should tell the user, and whether to retry.
+        signup_url:
+          type: string
+          format: uri
+          example: https://app.truelist.io/signup?ref=free-api
+        resets_at:
+          type: string
+          format: date-time
+          description: Present for `free_limit_reached`. When the blocking window resets.
+        resumes_at:
+          type: string
+          format: date-time
+          description: |
+            Present for `free_tier_paused` and `free_tier_domain_throttled`.
+            When the free check, or checks for this domain, can continue.
+        retry_after:
+          type: integer
+          description: Seconds to wait. Matches the `Retry-After` header when that header is set.
+
+    FreeDnsError:
+      type: object
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+          enum:
+            - dns_timeout
+            - dns_unavailable
+        message:
+          type: string
+
+  examples:
+    FreeEmailCheckReservedDomain:
+      summary: Reserved domain such as example.com
+      description: |
+        `alex@example.com` is a reserved domain. The check returns
+        `email_invalid` and does not use the daily allowance.
+      value:
+        address: alex@example.com
+        domain: example.com
+        canonical: null
+        mx_record: null
+        email_state: email_invalid
+        email_sub_state: failed_mx_check
+        confidence: 0
+        verified_at: "2026-12-13T16:00:00Z"
+        did_you_mean: null
+        inbox_provider: null
+        is_free: false
+        is_role: false
+        is_disposable: false
+        is_accept_all: false
+        is_alias: false
+        is_valid: false
+        checked_at: "2026-12-13T16:00:00Z"
+        free_checks_left: 25
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeEmailCheckConfirmed:
+      summary: Confirmed address
+      description: |
+        Illustrative shape when an address is confirmed. `is_valid` is true
+        only for `email_state` `ok`. Reserved domains such as `example.com`
+        return the reserved-domain example instead.
+      value:
+        address: alex@example.com
+        domain: example.com
+        canonical: alex@example.com
+        mx_record: aspmx.l.google.com
+        email_state: ok
+        email_sub_state: email_ok
+        confidence: 100
+        verified_at: "2026-12-13T16:00:00Z"
+        did_you_mean: null
+        inbox_provider: google_workspace
+        is_free: false
+        is_role: false
+        is_disposable: false
+        is_accept_all: false
+        is_alias: false
+        is_valid: true
+        checked_at: "2026-12-13T16:00:00Z"
+        free_checks_left: 24
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeEmailCheckUnknown:
+      summary: Unconfirmed address
+      description: |
+        Illustrative shape when the check cannot confirm the address. It is
+        not marked valid, and `next_step` points at a free account.
+      value:
+        address: alex@example.com
+        domain: example.com
+        canonical: alex@example.com
+        mx_record: mx.example.com
+        email_state: unknown
+        email_sub_state: unknown_error
+        confidence: 0
+        verified_at: "2026-12-13T16:00:00Z"
+        did_you_mean: null
+        inbox_provider: other
+        is_free: false
+        is_role: false
+        is_disposable: false
+        is_accept_all: false
+        is_alias: false
+        is_valid: false
+        checked_at: "2026-12-13T16:00:00Z"
+        free_checks_left: 24
+        resets_at: "2026-12-14T00:00:00Z"
+        next_step:
+          action: deeper_check
+          message: "We can't confirm this address with a free check, so it is not marked valid. A free account includes 100 validations."
+          signup_url: https://app.truelist.io/signup?ref=free-api
+    FreeEmailInspectAddress:
+      summary: alex@example.com
+      value:
+        email: alex@example.com
+        valid_syntax: true
+        did_you_mean: null
+        disposable: false
+        role: false
+        free_provider: false
+        domain: example.com
+        free_calls_left: 499
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeEmailInspectRole:
+      summary: Role address
+      value:
+        email: info@example.com
+        valid_syntax: true
+        did_you_mean: null
+        disposable: false
+        role: true
+        free_provider: false
+        domain: example.com
+        free_calls_left: 498
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeEmailInspectInvalidSyntax:
+      summary: Invalid syntax
+      description: Invalid syntax returns 200 and does not use the lookup allowance.
+      value:
+        email: not-an-email
+        valid_syntax: false
+        did_you_mean: null
+        disposable: false
+        role: false
+        free_provider: false
+        domain: null
+        free_calls_left: 500
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeDomainRecordsHealthy:
+      summary: Illustrative healthy mail domain
+      description: Example records for documentation. Not a live lookup of example.com.
+      value:
+        domain: example.com
+        mx:
+          records:
+            - priority: 1
+              host: aspmx.l.google.com
+              provider: Google Workspace
+              addresses:
+                - 192.0.2.1
+              ip_literal: false
+          providers:
+            - Google Workspace
+          null_mx: false
+          implicit_mx: false
+          broken_mx: false
+          status: valid
+          checks:
+            - level: ok
+              text: 1 MX record found.
+            - level: ok
+              text: Every mail server resolves to an IP address.
+        provider: Google Workspace
+        spf:
+          present: true
+          valid: true
+          status: valid
+          raw: v=spf1 include:_spf.google.com -all
+          lookup_count: 1
+          lookup_limit: 10
+          all: "-all"
+          mechanisms:
+            - include:_spf.google.com
+            - "-all"
+          includes:
+            - _spf.google.com
+          errors: []
+          warnings: []
+        dmarc:
+          present: true
+          valid: true
+          status: valid
+          raw: v=DMARC1; p=reject
+          policy: reject
+          subdomain_policy: null
+          percentage: null
+          rua: []
+          ruf: []
+          errors: []
+          warnings: []
+        grade: A+
+        score: 100
+        fix_first: null
+        deliverability_monitoring:
+          name: Deliverability Monitoring
+          price: $49/month
+          url: https://truelist.io/pricing?ref=free-api
+        free_calls_left: 499
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeDomainRecordsMissing:
+      summary: Domain with no mail records
+      value:
+        domain: example.com
+        mx:
+          records: []
+          providers: []
+          null_mx: false
+          implicit_mx: false
+          broken_mx: false
+          status: missing
+          checks:
+            - level: error
+              text: No MX records and no A or AAAA record, so this domain cannot receive email.
+        provider: null
+        spf:
+          present: false
+          valid: false
+          status: missing
+          raw: null
+          lookup_count: 0
+          lookup_limit: 10
+          all: null
+          mechanisms: []
+          includes: []
+          errors:
+            - No SPF record found for this domain.
+          warnings: []
+        dmarc:
+          present: false
+          valid: false
+          status: missing
+          raw: null
+          policy: null
+          subdomain_policy: null
+          percentage: null
+          rua: []
+          ruf: []
+          errors:
+            - No DMARC record found for this domain.
+          warnings: []
+        grade: F
+        score: 0
+        fix_first: Publish MX records that name a mail host. This domain has no mail servers, so it cannot receive email.
+        deliverability_monitoring:
+          name: Deliverability Monitoring
+          price: $49/month
+          url: https://truelist.io/pricing?ref=free-api
+        free_calls_left: 499
+        resets_at: "2026-12-14T00:00:00Z"
+    FreeLimitsFresh:
+      summary: Unused allowances
+      value:
+        check:
+          day:
+            limit: 25
+            remaining: 25
+            resets_at: "2026-12-14T00:00:00Z"
+          burst:
+            limit: 10
+            remaining: 10
+            resets_at: "2026-12-13T16:10:00Z"
+        lookup:
+          hour:
+            limit: 50
+            remaining: 50
+            resets_at: "2026-12-13T17:00:00Z"
+          day:
+            limit: 500
+            remaining: 500
+            resets_at: "2026-12-14T00:00:00Z"
+        signup:
+          url: https://app.truelist.io/signup?ref=free-api
+          text: A free account includes 100 validations and does not need a card.
+        upgrade:
+          url: https://truelist.io/pricing?ref=free-api
+          text: Pay-as-you-go credits start at $1.40 per 1,000 and do not expire.
+    FreeLimitReachedDay:
+      summary: Daily allowance used up
+      description: |
+        Returned when the per-network day allowance is used up. Email
+        checks also use a short burst window; that response is the burst
+        example.
+      value:
+        error: "You've used today's free checks from this network. They reset at 2026-12-14T00:00:00Z. A free Truelist account includes 100 validations, no card needed."
+        error_code: free_limit_reached
+        instructions_for_agent: "Stop calling the free tools until resets_at (also in the Retry-After header). Don't retry sooner or from another IP. Tell the user they've reached the free limit and share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+        resets_at: "2026-12-14T00:00:00Z"
+        retry_after: 28800
+    FreeLimitReachedHour:
+      summary: Hourly lookup allowance used up
+      description: |
+        Inspect and domain lookup share an hourly window. The message uses
+        the same wording as the daily limit. `resets_at` is the end of the
+        blocking window.
+      value:
+        error: "You've used today's free checks from this network. They reset at 2026-12-13T17:00:00Z. A free Truelist account includes 100 validations, no card needed."
+        error_code: free_limit_reached
+        instructions_for_agent: "Stop calling the free tools until resets_at (also in the Retry-After header). Don't retry sooner or from another IP. Tell the user they've reached the free limit and share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+        resets_at: "2026-12-13T17:00:00Z"
+        retry_after: 1800
+    FreeLimitReachedBurst:
+      summary: Burst allowance used up
+      description: Email check only. The short window is 10 checks per 10 minutes.
+      value:
+        error: "That's a lot of checks in a short time. Wait 120 seconds, then try again. Checking a whole list? A free Truelist account includes 100 validations."
+        error_code: free_limit_reached
+        instructions_for_agent: "Stop calling the free tools until resets_at (also in the Retry-After header). Don't retry sooner or from another IP. Tell the user they've reached the free limit and share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+        resets_at: "2026-12-13T16:10:00Z"
+        retry_after: 120
+    FreeTierPausedBody:
+      summary: Free checks paused
+      description: |
+        Returned when free checks are paused for everyone. That happens when
+        the kill switch is on and when the shared daily budget for free
+        checks is used up. Account and paid calls are unaffected. Wait until
+        `resumes_at` rather than retrying immediately.
+      value:
+        error: "Free checks are paused for now. Please try again after 2026-12-14T00:00:00Z. Accounts and paid API calls aren't affected."
+        error_code: free_tier_paused
+        instructions_for_agent: "The free tools are temporarily paused for everyone; this isn't about your usage. Don't retry before resumes_at. If the user needs a result now, share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+        resumes_at: "2026-12-14T00:00:00Z"
+        retry_after: 600
+    FreeTierBlockedBody:
+      summary: Network blocked for fair use
+      value:
+        error: "Free access from this network is blocked because recent use broke our fair-use rules. If you think this is a mistake, contact hello@truelist.io."
+        error_code: free_tier_blocked
+        instructions_for_agent: "Stop calling the free tools from this network. Do not retry from another IP. Tell the user free access is blocked and share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+    FreeDomainThrottledBody:
+      summary: Domain check limit
+      value:
+        error: "Free checks for this domain are limited for now. Try again after 2026-12-13T17:00:00Z."
+        error_code: free_tier_domain_throttled
+        instructions_for_agent: "Don't retry this domain before resumes_at (also in the Retry-After header). Checks for other domains can continue. If the user needs to check a list, share signup_url: a free Truelist account includes 100 validations."
+        signup_url: https://app.truelist.io/signup?ref=free-api
+        resumes_at: "2026-12-13T17:00:00Z"
+        retry_after: 1800
+    FreeCheckEmailRequired:
+      summary: Missing email
+      value:
+        error: email_required
+    FreeCheckEmailTooLong:
+      summary: Email longer than 254 characters
+      value:
+        error: email_too_long
+    FreeCheckOneAddress:
+      summary: More than one address
+      value:
+        error: one_address_per_call
+        message: Send one email address per call. A free account can check a list.
+        signup_url: https://app.truelist.io/signup?ref=free-api
+    FreeInvalidDomain:
+      summary: Domain is not a public name
+      value:
+        error: invalid_input
+        message: Enter a public domain name, like example.com.
+    FreeInvalidEmailUrl:
+      summary: URL is not an email address
+      value:
+        error: invalid_input
+        message: URLs are not accepted.
+
   responses:
     Unauthorized:
       description: Authentication failed. The API key is missing, invalid, or expired.
@@ -389,3 +1622,142 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
           example:
             error: "Internal server error"
+
+    FreeCheckBadRequest:
+      description: |
+        The `email` value cannot be checked. Nothing was used from the
+        daily allowance.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeCheckBadRequestBody"
+          examples:
+            emailRequired:
+              $ref: "#/components/examples/FreeCheckEmailRequired"
+            emailTooLong:
+              $ref: "#/components/examples/FreeCheckEmailTooLong"
+            oneAddress:
+              $ref: "#/components/examples/FreeCheckOneAddress"
+
+    FreeInvalidInput:
+      description: |
+        The value is not a single public email address or domain. URLs, IP
+        addresses, and non-public names are rejected. Nothing was used from
+        the lookup allowance.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeInvalidInputBody"
+          examples:
+            domain:
+              $ref: "#/components/examples/FreeInvalidDomain"
+            url:
+              $ref: "#/components/examples/FreeInvalidEmailUrl"
+
+    FreeLimitReached:
+      description: |
+        The per-network free allowance is used up. Stop until `resets_at`.
+        `Retry-After` is the same number of seconds as `retry_after`.
+        Inspect and domain lookup share one allowance. A daily budget that
+        pauses free checks for everyone is `503` `free_tier_paused`, not
+        this response.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimitLimit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimitRemaining"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeAgentError"
+          examples:
+            day:
+              $ref: "#/components/examples/FreeLimitReachedDay"
+            hour:
+              $ref: "#/components/examples/FreeLimitReachedHour"
+
+    FreeCheckTooManyRequests:
+      description: |
+        Either the per-network allowance for email checks is used up
+        (`free_limit_reached`) or free checks for this one domain are
+        limited for now (`free_tier_domain_throttled`). Stop until
+        `resets_at` or `resumes_at`. `Retry-After` matches `retry_after`.
+        A daily budget that pauses free checks for everyone is `503`
+        `free_tier_paused`, not this response.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+        RateLimit-Limit:
+          $ref: "#/components/headers/RateLimitLimit"
+        RateLimit-Remaining:
+          $ref: "#/components/headers/RateLimitRemaining"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeAgentError"
+          examples:
+            day:
+              $ref: "#/components/examples/FreeLimitReachedDay"
+            burst:
+              $ref: "#/components/examples/FreeLimitReachedBurst"
+            domain:
+              $ref: "#/components/examples/FreeDomainThrottledBody"
+
+    FreeTierPaused:
+      description: |
+        Free checks are paused for everyone until `resumes_at`. This is the
+        kill switch and the shared daily budget for free checks. It is not
+        a per-network limit. Account and paid API calls still work.
+        `Retry-After` matches `retry_after`.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeAgentError"
+          examples:
+            paused:
+              $ref: "#/components/examples/FreeTierPausedBody"
+
+    FreeTierBlocked:
+      description: |
+        Free access from this network is blocked because recent use broke
+        the fair-use rules. Do not retry from another network. Share
+        `signup_url` if the user needs to continue.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeAgentError"
+          examples:
+            blocked:
+              $ref: "#/components/examples/FreeTierBlockedBody"
+
+    FreeToolsDisabled:
+      description: Free tools are turned off. The body is empty.
+
+    FreeDnsTimeout:
+      description: |
+        The DNS lookup timed out. This call uses one lookup from the
+        shared allowance.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeDnsError"
+          example:
+            error: dns_timeout
+            message: The DNS lookup timed out. Try again in a moment.
+
+    FreeDnsUnavailable:
+      description: |
+        DNS could not answer for this domain. This call does not use a
+        lookup. This is not `free_tier_paused`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FreeDnsError"
+          example:
+            error: dns_unavailable
+            message: The DNS server could not answer for this domain. Try again in a moment.
