@@ -120,6 +120,97 @@
           ]
         }
       ]
+    },
+    {
+      "name": "Free tools",
+      "auth": {
+        "type": "noauth"
+      },
+      "description": "Keyless tools. No API key. One address or domain per call.",
+      "item": [
+        {
+          "name": "Check one email address",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "url": {
+              "raw": "{{base_url}}/api/v1/free/email/check?email=alex@example.com",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "free", "email", "check"],
+              "query": [
+                {
+                  "key": "email",
+                  "value": "alex@example.com"
+                }
+              ]
+            },
+            "description": "Check one address without an API key. Read is_valid. Reserved domains such as example.com return email_invalid."
+          },
+          "response": []
+        },
+        {
+          "name": "Inspect an email address",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "url": {
+              "raw": "{{base_url}}/api/v1/free/email/inspect?email=alex@example.com",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "free", "email", "inspect"],
+              "query": [
+                {
+                  "key": "email",
+                  "value": "alex@example.com"
+                }
+              ]
+            },
+            "description": "Syntax, typo suggestion, and disposable, role, and free-provider flags."
+          },
+          "response": []
+        },
+        {
+          "name": "Look up domain mail records",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "url": {
+              "raw": "{{base_url}}/api/v1/free/domain/records?domain=example.com",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "free", "domain", "records"],
+              "query": [
+                {
+                  "key": "domain",
+                  "value": "example.com"
+                }
+              ]
+            },
+            "description": "Published MX, SPF, and DMARC records, plus a grade."
+          },
+          "response": []
+        },
+        {
+          "name": "Peek free limits",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "url": {
+              "raw": "{{base_url}}/api/v1/free/limits",
+              "host": ["{{base_url}}"],
+              "path": ["api", "v1", "free", "limits"]
+            },
+            "description": "Current allowances. This call does not use them."
+          },
+          "response": []
+        }
+      ]
     }
   ]
 }

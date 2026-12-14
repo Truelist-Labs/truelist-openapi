@@ -34,3 +34,25 @@ echo "=== GET /me ==="
 curl -s -X GET "${BASE_URL}/me" \
   -H "Authorization: Bearer ${API_KEY}" | python3 -m json.tool
 echo
+
+# ---------------------------------------------------------------------------
+# Free agent tools. No API key. One address or domain per call.
+# ---------------------------------------------------------------------------
+echo "=== GET /api/v1/free/email/check ==="
+curl -s -G "${BASE_URL}/api/v1/free/email/check" \
+  --data-urlencode "email=alex@example.com" | python3 -m json.tool
+echo
+
+echo "=== GET /api/v1/free/email/inspect ==="
+curl -s -G "${BASE_URL}/api/v1/free/email/inspect" \
+  --data-urlencode "email=alex@example.com" | python3 -m json.tool
+echo
+
+echo "=== GET /api/v1/free/domain/records ==="
+curl -s -G "${BASE_URL}/api/v1/free/domain/records" \
+  --data-urlencode "domain=example.com" | python3 -m json.tool
+echo
+
+echo "=== GET /api/v1/free/limits ==="
+curl -s "${BASE_URL}/api/v1/free/limits" | python3 -m json.tool
+echo
